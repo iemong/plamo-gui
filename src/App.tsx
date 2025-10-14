@@ -1,13 +1,13 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, UnlistenFn } from "@tauri-apps/api/event";
 import { HeaderTabs } from "@/components/HeaderTabs";
 import { LangSelector } from "@/components/LangSelector";
 import { Textarea } from "@/components/ui/textarea";
 import { Progress } from "@/components/ui/progress";
-import { ShortcutHint } from "@/components/ShortcutHint";
 import { Toast } from "@/components/ui/toast";
 import { SettingsDialog } from "@/components/SettingsDialog";
+import { ShortcutHint } from "@/components/ShortcutHint";
 import type { HistoryItem, Settings } from "@/types";
 import { Languages, ArrowLeftRight, Settings as SettingsIcon, Copy, FileText, FileDown, Loader2 } from "lucide-react";
 
@@ -15,8 +15,8 @@ import { Languages, ArrowLeftRight, Settings as SettingsIcon, Copy, FileText, Fi
 
 function App() {
   const [tab, setTab] = useState<"translate" | "history">("translate");
-  const [from, setFrom] = useState<string>("auto");
-  const [to, setTo] = useState<string>("en");
+  const [from, setFrom] = useState<string>("en");
+  const [to, setTo] = useState<string>("ja");
   const [input, setInput] = useState<string>("");
   const [output, setOutput] = useState<string>("");
   const [status, setStatus] = useState<"ready" | "translating" | "done" | "error">("ready");
@@ -27,7 +27,13 @@ function App() {
   const listeners = useRef<UnlistenFn[]>([]);
   const [settings, setSettings] = useState<Settings | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [miniOpen, setMiniOpen] = useState(false);
+  const swapLanguages = useCallback(() => {
+    setFrom((prevFrom) => {
+      const nextFrom = to;
+      setTo(prevFrom);
+      return nextFrom;
+    });
+  }, [to]);
 
   // Load history on boot
   useEffect(() => {
@@ -41,44 +47,23 @@ function App() {
           style_preset: "business",
           glossary_path: undefined,
           timeout_ms: 60000,
-          double_copy: { enabled: true, paste_mode: "popup", auto_copy: false },
+          quick_shortcut: "cmd-j",
         }),
       );
   }, []);
 
-  // Handle double-copy signal from backend
   useEffect(() => {
-    const un = listen<{ text?: string }>("double-copy", async (e) => {
-      let text = (e.payload?.text ?? "").trim();
-      if (!text) {
-        try {
-          const t = await navigator.clipboard.readText();
-          if (t && t.trim()) text = t.trim();
-        } catch {
-          // ignore
-        }
-      }
-      if (!text) text = input; // 最後のフォールバック
-      if (text && settings?.double_copy.enabled !== false) {
-        setInput(text);
-        setMiniOpen(false);
-        translate(text);
-      }
+    const un = listen<{ text?: string }>("quick-shortcut", (e) => {
+      const text = (e.payload?.text ?? "").trim();
+      if (!text) return;
+      setTab("translate");
+      setInput(text);
+      translate(text);
     });
     return () => {
       un.then((f) => f());
     };
   }, []);
-
-  // ESC でミニウィンドウを閉じる
-  useEffect(() => {
-    if (!miniOpen) return;
-    const onKey = (ev: KeyboardEvent) => {
-      if (ev.key === "Escape") setMiniOpen(false);
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [miniOpen]);
 
   const translate = async (text: string) => {
     if (status === "translating") return;
@@ -111,7 +96,6 @@ function App() {
         // 中断・タイムアウト等は履歴追加やコピーを行わず、待機状態へ
         setStatus("ready");
         setProgress(null);
-        setMiniOpen(false);
         return;
       }
       setStatus("done");
@@ -126,16 +110,6 @@ function App() {
       };
       setHistory((prev) => [item, ...prev].slice(0, 200));
       invoke("append_history", { item }).catch(() => {});
-      // auto copy depending on settings / paste mode
-      const shouldCopy = settings?.double_copy.auto_copy || settings?.double_copy.paste_mode === "clipboard";
-      if (shouldCopy && output) {
-        try {
-          await navigator.clipboard.writeText(output);
-        } catch {
-          // ignore
-        }
-      }
-      setMiniOpen(false);
     });
     listeners.current = [u1, u2, uFinal, u3];
     // Map language codes to CLI-expected labels
@@ -199,43 +173,57 @@ function App() {
     return () => clearTimeout(t);
   }, [input, from, to]);
 
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!e.metaKey || e.altKey || e.shiftKey || e.key.toLowerCase() !== "r") return;
+      e.preventDefault();
+      swapLanguages();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [swapLanguages]);
+
   return (
     <main className="mx-auto min-h-screen max-w-[1200px] p-4 md:p-6">
       {/* Header */}
       <div className="mb-4 flex items-center justify-between">
         <HeaderTabs tab={tab} onChange={setTab} />
         <div className="flex items-center gap-2">
-          <ShortcutHint label={(function () {
-            const sc = settings?.double_copy?.shortcut ?? "Super+Shift+C";
-            const isMac = typeof navigator !== "undefined" && /Mac/i.test(navigator.platform || navigator.userAgent);
-            const mapLegacy = (k: string) => {
-              switch (k) {
-                case "cmd-shift-c":
-                  return isMac ? "⌘⇧C" : "Ctrl+Shift+C";
-                case "cmd-alt-c":
-                  return isMac ? "⌘⌥C" : "Ctrl+Alt+C";
-                case "cmd-k":
-                  return isMac ? "⌘K" : "Ctrl+K";
-                default:
-                  return k;
-              }
-            };
-            const pretty = (spec: string) => {
-              if (!spec.includes("+")) return mapLegacy(spec) + (isMac ? " でクイック翻訳" : " to Quick Translate");
-              const parts = spec.split("+");
-              const mods = parts.slice(0, -1);
-              const key = parts.slice(-1)[0];
-              const sym = (m: string) => {
-                if (!isMac) return m;
-                return m === "Super" ? "⌘" : m === "Shift" ? "⇧" : m === "Alt" ? "⌥" : m === "Control" ? "⌃" : m;
+          <ShortcutHint
+            label={(function () {
+              const sc = settings?.quick_shortcut ?? "Super+J";
+              const isMac = typeof navigator !== "undefined" && /Mac/i.test(navigator.platform || navigator.userAgent);
+              const mapLegacy = (k: string) => {
+                switch (k) {
+                  case "cmd-shift-c":
+                    return isMac ? "⌘⇧C" : "Ctrl+Shift+C";
+                  case "cmd-alt-c":
+                    return isMac ? "⌘⌥C" : "Ctrl+Alt+C";
+                  case "cmd-k":
+                    return isMac ? "⌘K" : "Ctrl+K";
+                  case "cmd-j":
+                    return isMac ? "⌘J" : "Ctrl+J";
+                  default:
+                    return k;
+                }
               };
-              const left = isMac ? mods.map(sym).join("") : mods.join("+");
-              const k = key.length === 1 ? key.toUpperCase() : key;
-              const txt = isMac ? `${left}${k}` : `${left}+${k}`;
-              return isMac ? `${txt} でクイック翻訳` : `${txt} to Quick Translate`;
-            };
-            return pretty(sc);
-          })()} />
+              const pretty = (spec: string) => {
+                if (!spec.includes("+")) return mapLegacy(spec) + (isMac ? " でクイック翻訳" : " for quick translate");
+                const parts = spec.split("+");
+                const mods = parts.slice(0, -1);
+                const key = parts.slice(-1)[0];
+                const sym = (m: string) => {
+                  if (!isMac) return m;
+                  return m === "Super" ? "⌘" : m === "Shift" ? "⇧" : m === "Alt" ? "⌥" : m === "Control" ? "⌃" : m;
+                };
+                const left = isMac ? mods.map(sym).join("") : mods.join("+");
+                const k = key.length === 1 ? key.toUpperCase() : key;
+                const txt = isMac ? `${left}${k}` : `${left}+${k}`;
+                return isMac ? `${txt} でクイック翻訳` : `${txt} for quick translate`;
+              };
+              return pretty(sc);
+            })()}
+          />
           <button
             className="inline-flex items-center gap-1 rounded-md border px-2 py-1 text-sm hover:bg-accent"
             onClick={() => setSettingsOpen(true)}
@@ -251,14 +239,10 @@ function App() {
         <section className="grid grid-cols-1 gap-4 md:grid-cols-2 md:gap-6">
           {/* Row: From | Swap | To */}
           <div className="md:col-span-2 grid grid-cols-[1fr_auto_1fr] items-center gap-4">
-            <LangSelector id="from" detectable value={from} onChange={setFrom} />
+            <LangSelector id="from" value={from} onChange={setFrom} />
             <button
               className="mx-auto inline-flex h-9 items-center justify-center rounded-md border px-3 text-sm hover:bg-accent"
-              onClick={() => {
-                const t = from;
-                setFrom(to);
-                setTo(t);
-              }}
+              onClick={swapLanguages}
               title="Swap languages"
               aria-label="Swap languages"
             >
@@ -380,35 +364,18 @@ function App() {
         </section>
       )}
 
-      {/* Mini Window (popup mode) */}
-      {miniOpen && (
-        <div className="fixed right-4 top-4 z-50 w-[560px] max-h-[70vh] rounded-2xl border bg-card p-4 shadow-2xl">
-          <div className="mb-2 flex items-center justify-between">
-            <div className="text-xs text-muted-foreground">engine: {settings?.engine ?? "plamo"}</div>
-            <button className="rounded-md border px-2 py-1 text-xs hover:bg-accent" onClick={() => setMiniOpen(false)}>
-              Close
-            </button>
-          </div>
-          <div className="mb-2 text-xs text-muted-foreground">{from} → {to}</div>
-          <div className="grid gap-2">
-            <textarea className="h-24 rounded-xl border bg-background p-2 text-sm" readOnly value={input} />
-            <textarea className="h-36 rounded-xl border bg-background p-2 text-sm" readOnly value={output} />
-          </div>
-        </div>
-      )}
-
       {/* Settings Dialog */}
       {settingsOpen && settings && (
-          <SettingsDialog
-            open={settingsOpen}
-            settings={settings}
-            onChange={setSettings}
-            onClose={() => setSettingsOpen(false)}
-            onSave={async () => {
-              if (!settings) return;
+        <SettingsDialog
+          open={settingsOpen}
+          settings={settings}
+          onChange={setSettings}
+          onClose={() => setSettingsOpen(false)}
+          onSave={async () => {
+            if (!settings) return;
             await invoke("save_settings", { s: settings }).catch(() => {});
-            if (settings.double_copy?.shortcut) {
-              await invoke("update_shortcut", { shortcut: settings.double_copy.shortcut }).catch(() => {});
+            if (settings.quick_shortcut) {
+              await invoke("update_shortcut", { shortcut: settings.quick_shortcut }).catch(() => {});
             }
             setSettingsOpen(false);
           }}

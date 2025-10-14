@@ -1,5 +1,6 @@
 import React from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Settings } from "@/types";
 
 type Props = {
@@ -13,36 +14,29 @@ type Props = {
 export function SettingsDialog({ open, settings, onChange, onClose, onSave }: Props) {
   if (!open) return null;
   const [recording, setRecording] = React.useState(false);
-  const [, setRecorded] = React.useState<string | null>(null);
 
   React.useEffect(() => {
     if (!recording) return;
     const onKey = (e: KeyboardEvent) => {
       e.preventDefault();
       e.stopPropagation();
-      // Build spec string for plugin: Super/Control/Alt/Shift + Key
       const mods: string[] = [];
-      // platform info is not used in spec; keep for future enhancements
       if (e.ctrlKey) mods.push("Control");
       if (e.altKey) mods.push("Alt");
       if (e.shiftKey) mods.push("Shift");
       if (e.metaKey) mods.push("Super");
-      // Ignore pure modifier presses
       const k = e.key;
       if (["Shift", "Control", "Alt", "Meta"].includes(k)) return;
-      // Normalize key
       let key = k.length === 1 ? k.toUpperCase() : k;
-      // Special-case common names
       if (key === "Escape") key = "Esc";
       if (key.startsWith("Arrow")) key = key.replace("Arrow", "");
       const spec = [...mods, key].join("+");
-      setRecorded(spec);
       setRecording(false);
-      onChange({ ...settings, double_copy: { ...settings.double_copy, shortcut: spec } });
+      onChange({ ...settings, quick_shortcut: spec });
     };
     window.addEventListener("keydown", onKey, { capture: true });
     return () => window.removeEventListener("keydown", onKey, { capture: true } as any);
-  }, [recording]);
+  }, [recording, onChange, settings]);
   return (
     <div className="fixed inset-0 z-50 grid place-items-center bg-black/40 p-4" onClick={onClose}>
       <div className="w-full max-w-lg rounded-2xl border bg-card p-4 shadow" onClick={(e) => e.stopPropagation()}>
@@ -50,29 +44,37 @@ export function SettingsDialog({ open, settings, onChange, onClose, onSave }: Pr
         <div className="grid gap-3">
           <label className="grid gap-1 text-sm">
             <span className="text-muted-foreground">Style preset</span>
-            <select
-              className="h-9 rounded-md border bg-background px-2 text-sm"
+            <Select
               value={settings.style_preset}
-              onChange={(e) => onChange({ ...settings, style_preset: e.target.value as Settings["style_preset"] })}
+              onValueChange={(value) => onChange({ ...settings, style_preset: value as Settings["style_preset"] })}
             >
-              <option value="business">business</option>
-              <option value="tech">tech</option>
-              <option value="casual">casual</option>
-            </select>
+              <SelectTrigger>
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="business">business</SelectItem>
+                <SelectItem value="tech">tech</SelectItem>
+                <SelectItem value="casual">casual</SelectItem>
+              </SelectContent>
+            </Select>
           </label>
 
           <div className="grid grid-cols-2 gap-3">
             <label className="grid gap-1 text-sm">
               <span className="text-muted-foreground">Precision</span>
-              <select
-                className="h-9 rounded-md border bg-background px-2 text-sm"
+              <Select
                 value={settings.plamo.precision}
-                onChange={(e) => onChange({ ...settings, plamo: { ...settings.plamo, precision: e.target.value as any } })}
+                onValueChange={(value) => onChange({ ...settings, plamo: { ...settings.plamo, precision: value as Settings["plamo"]["precision"] } })}
               >
-                <option value="4bit">4bit</option>
-                <option value="8bit">8bit</option>
-                <option value="bf16">bf16</option>
-              </select>
+                <SelectTrigger>
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="4bit">4bit</SelectItem>
+                  <SelectItem value="8bit">8bit</SelectItem>
+                  <SelectItem value="bf16">bf16</SelectItem>
+                </SelectContent>
+              </Select>
             </label>
             <label className="grid gap-1 text-sm">
               <span className="text-muted-foreground">Timeout (ms)</span>
@@ -98,62 +100,26 @@ export function SettingsDialog({ open, settings, onChange, onClose, onSave }: Pr
           <PlamoPathField settings={settings} onChange={onChange} />
 
           <div className="grid gap-2 rounded-lg border p-3">
-            <div className="text-sm font-medium">Double Copy</div>
-            <label className="flex items-center gap-2 text-sm">
-              <input
-                type="checkbox"
-                checked={settings.double_copy.enabled}
-                onChange={(e) => onChange({ ...settings, double_copy: { ...settings.double_copy, enabled: e.target.checked } })}
-              />
-              <span>Enable</span>
-            </label>
+            <div className="text-sm font-medium">Global Shortcut</div>
             <div className="grid gap-1 text-sm">
               <span className="text-muted-foreground">Keyboard Shortcut</span>
               <div className="flex items-center justify-between gap-2 rounded-md border bg-background px-3 py-2">
                 <div className="text-xs text-muted-foreground">
-                  {settings.double_copy.shortcut ?? "Not set"}
+                  {settings.quick_shortcut ?? "Not set"}
                 </div>
                 <button
                   type="button"
                   className="rounded-md border px-2 py-1 text-xs hover:bg-accent disabled:opacity-50"
                   onClick={() => {
-                    setRecorded(null);
                     setRecording(true);
                   }}
+                  disabled={recording}
                 >
-                  {recording ? "Press keys..." : "Record Shortcut"}
+                  {recording ? "Press keys..." : "Record"}
                 </button>
               </div>
-              <div className="text-xs text-muted-foreground">例: Super+Shift+C（macOSの⌘はSuper） / Control+Shift+C</div>
+              <div className="text-xs text-muted-foreground">例: Super+J（macOSの⌘はSuper） / Control+J</div>
             </div>
-            <div className="flex items-center gap-3 text-sm">
-              <label className="flex items-center gap-1">
-                <input
-                  type="radio"
-                  name="paste-mode"
-                  checked={settings.double_copy.paste_mode === "popup"}
-                  onChange={() => onChange({ ...settings, double_copy: { ...settings.double_copy, paste_mode: "popup" } })}
-                />
-                popup
-              </label>
-              <label className="flex items-center gap-1">
-                <input
-                  type="radio"
-                  name="paste-mode"
-                  checked={settings.double_copy.paste_mode === "clipboard"}
-                  onChange={() => onChange({ ...settings, double_copy: { ...settings.double_copy, paste_mode: "clipboard" } })}
-                />
-                clipboard
-              </label>
-            </div>
-            <label className="flex items-center gap-2 text-sm">
-              <input
-                type="checkbox"
-                checked={settings.double_copy.auto_copy}
-                onChange={(e) => onChange({ ...settings, double_copy: { ...settings.double_copy, auto_copy: e.target.checked } })}
-              />
-              <span>Auto copy result</span>
-            </label>
           </div>
 
           <div className="flex items-center justify-end gap-2 pt-2">

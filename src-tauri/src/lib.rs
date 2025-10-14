@@ -1,5 +1,5 @@
-use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use std::{collections::HashMap, process::Stdio, sync::Arc};
 use tauri::{Emitter, Manager};
 // Clipboard read is handled via arboard for now; plugin provides JS-side APIs.
@@ -18,7 +18,11 @@ pub struct Settings {
     pub style_preset: String,
     pub glossary_path: Option<String>,
     pub timeout_ms: u64,
-    pub double_copy: DoubleCopy,
+    #[serde(default)]
+    pub quick_shortcut: Option<String>,
+    #[serde(default)]
+    #[serde(skip_serializing)]
+    pub double_copy: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -27,15 +31,6 @@ pub struct PlamoCfg {
     pub server: bool,
     #[serde(rename = "binPath", skip_serializing_if = "Option::is_none")]
     pub bin_path: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DoubleCopy {
-    pub enabled: bool,
-    pub paste_mode: String,
-    pub auto_copy: bool,
-    #[serde(default)]
-    pub shortcut: Option<String>,
 }
 
 impl Default for Settings {
@@ -50,12 +45,8 @@ impl Default for Settings {
             style_preset: "business".into(),
             glossary_path: None,
             timeout_ms: 60_000,
-            double_copy: DoubleCopy {
-                enabled: true,
-                paste_mode: "popup".into(),
-                auto_copy: false,
-                shortcut: Some("cmd-shift-c".into()),
-            },
+            quick_shortcut: Some("cmd-j".into()),
+            double_copy: None,
         }
     }
 }
@@ -268,15 +259,6 @@ fn load_history(app: tauri::AppHandle) -> Result<Vec<HistoryItem>, String> {
     Ok(out)
 }
 
-use std::sync::Mutex as StdMutex;
-use std::time::{Duration as StdDuration, Instant};
-struct DoubleCopyState {
-    last: Option<Instant>,
-}
-
-#[derive(Clone)]
-struct DoubleCopyShared(Arc<StdMutex<DoubleCopyState>>);
-
 fn read_settings_from_disk(app: &tauri::AppHandle) -> Settings {
     let p = match app.path().app_config_dir() {
         Ok(p) => p,
@@ -285,8 +267,14 @@ fn read_settings_from_disk(app: &tauri::AppHandle) -> Settings {
     let f = p.join("settings.json");
     if let Ok(s) = std::fs::read_to_string(f) {
         if let Ok(mut cfg) = serde_json::from_str::<Settings>(&s) {
-            if cfg.double_copy.shortcut.is_none() {
-                cfg.double_copy.shortcut = Some("cmd-shift-c".into());
+            if cfg.quick_shortcut.is_none() {
+                let legacy = cfg
+                    .double_copy
+                    .as_ref()
+                    .and_then(|v| v.get("shortcut"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+                cfg.quick_shortcut = legacy.or_else(|| Some("cmd-j".into()));
             }
             return cfg;
         }
@@ -322,38 +310,34 @@ fn resolve_bin_path(bin: &str) -> Option<String> {
     None
 }
 
+fn trigger_quick_shortcut<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+    let text = simulate_copy_and_read();
+    if text.trim().is_empty() {
+        return;
+    }
+    let _ = app.emit("quick-shortcut", json!({ "text": text }));
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.set_focus();
+    }
+}
+
 fn register_quick_shortcut<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
-    state: Arc<StdMutex<DoubleCopyState>>,
     shortcut: &str,
-) -> anyhow::Result<()> {
-    use tauri_plugin_global_shortcut::GlobalShortcutExt;
+) -> Result<(), tauri_plugin_global_shortcut::Error> {
+    use std::str::FromStr;
+    use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut};
+
     let gs = app.global_shortcut();
-    // clear existing
     let _ = gs.unregister_all();
 
-    // If a raw spec like "Super+Shift+C" / "Control+Alt+K" is provided, use it directly
-    if shortcut.contains('+') {
-        let st = state.clone();
-        gs.on_shortcut(shortcut, move |app, _sc, _ev| {
-            let mut s = st.lock().unwrap();
-            let now = Instant::now();
-            let _is_double = s
-                .last
-                .map(|t| now.duration_since(t) < StdDuration::from_millis(500))
-                .unwrap_or(false);
-            s.last = Some(now);
-            // DeepL 風: ショートカット押下時に "Copy" をシミュレートし、選択範囲を取得
-            let text = simulate_copy_and_read();
-            let _ = app.emit("double-copy", serde_json::json!({ "text": text }));
-            if let Some(w) = app.get_webview_window("main") {
-                let _ = w.set_focus();
-            }
+    if let Ok(custom) = Shortcut::from_str(shortcut) {
+        gs.on_shortcut(custom, move |app, _sc, _ev| {
+            trigger_quick_shortcut(app);
         })?;
         return Ok(());
     }
 
-    use tauri_plugin_global_shortcut::{Code, Modifiers, Shortcut};
     let (mods, code) = match shortcut {
         "cmd-shift-c" => {
             #[cfg(target_os = "macos")]
@@ -363,6 +347,16 @@ fn register_quick_shortcut<R: tauri::Runtime>(
             #[cfg(not(target_os = "macos"))]
             {
                 (Modifiers::CONTROL | Modifiers::SHIFT, Code::KeyC)
+            }
+        }
+        "cmd-j" => {
+            #[cfg(target_os = "macos")]
+            {
+                (Modifiers::SUPER, Code::KeyJ)
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                (Modifiers::CONTROL, Code::KeyJ)
             }
         }
         "cmd-alt-c" => {
@@ -388,71 +382,208 @@ fn register_quick_shortcut<R: tauri::Runtime>(
         _ => {
             #[cfg(target_os = "macos")]
             {
-                (Modifiers::SUPER | Modifiers::SHIFT, Code::KeyC)
+                (Modifiers::SUPER, Code::KeyJ)
             }
             #[cfg(not(target_os = "macos"))]
             {
-                (Modifiers::CONTROL | Modifiers::SHIFT, Code::KeyC)
+                (Modifiers::CONTROL, Code::KeyJ)
             }
         }
     };
-    let st = state.clone();
+
     gs.on_shortcut(Shortcut::new(Some(mods), code), move |app, _sc, _ev| {
-        let mut s = st.lock().unwrap();
-        let now = Instant::now();
-        let is_double = s
-            .last
-            .map(|t| now.duration_since(t) < StdDuration::from_millis(500))
-            .unwrap_or(false);
-        s.last = Some(now);
-        // DeepL 風: 単押しで Copy シミュレート→取得（将来は設定でダブル押しに対応可能）
-        if true || is_double {
-            let text = simulate_copy_and_read();
-            let _ = app.emit("double-copy", serde_json::json!({ "text": text }));
-            if let Some(w) = app.get_webview_window("main") {
-                let _ = w.set_focus();
-            }
-        }
+        trigger_quick_shortcut(app);
     })?;
     Ok(())
 }
 
 fn simulate_copy_and_read() -> String {
-    // 1) 選択範囲に対して OS の Copy をシミュレート
-    use enigo::{Enigo, Key, KeyboardControllable};
-    let mut enigo = Enigo::new();
     #[cfg(target_os = "macos")]
     {
-        enigo.key_down(Key::Meta);
-        enigo.key_click(Key::Layout('c'));
-        enigo.key_up(Key::Meta);
+        if let Some(text) = mac_accessibility::focused_selection_text() {
+            return text;
+        }
     }
-    #[cfg(not(target_os = "macos"))]
+
+    #[cfg(target_os = "macos")]
     {
-        enigo.key_down(Key::Control);
-        enigo.key_click(Key::Layout('c'));
-        enigo.key_up(Key::Control);
+        mac_accessibility::show_permission_alert();
     }
-    // 2) クリップボード更新待ち（短い待機）
-    std::thread::sleep(std::time::Duration::from_millis(120));
-    // 3) クリップボードから取得
-    arboard::Clipboard::new()
-        .and_then(|mut cb| cb.get_text())
-        .unwrap_or_default()
+
+    "".into()
+}
+
+#[cfg(target_os = "macos")]
+mod mac_accessibility {
+    use std::{ffi::c_void, ffi::CString};
+
+    type CFTypeRef = *const c_void;
+    type CFStringRef = *const c_void;
+    type AXUIElementRef = *mut c_void;
+    type CFIndex = isize;
+
+    #[repr(C)]
+    struct CFRange {
+        location: CFIndex,
+        length: CFIndex,
+    }
+
+    #[link(name = "ApplicationServices", kind = "framework")]
+    extern "C" {
+        fn AXUIElementCreateSystemWide() -> AXUIElementRef;
+        fn AXUIElementCopyAttributeValue(
+            element: AXUIElementRef,
+            attribute: CFStringRef,
+            value: *mut CFTypeRef,
+        ) -> i32;
+        fn CFStringCreateWithCString(
+            alloc: *const c_void,
+            c_str: *const i8,
+            encoding: u32,
+        ) -> CFStringRef;
+        fn CFUserNotificationDisplayAlert(
+            timeout: f64,
+            flags: u64,
+            icon: CFTypeRef,
+            sound: CFTypeRef,
+            localization: CFTypeRef,
+            alert_header: CFStringRef,
+            alert_message: CFStringRef,
+            default_button: CFStringRef,
+            alternate_button: CFStringRef,
+            other_button: CFStringRef,
+            response_flags: *mut u32,
+        ) -> i32;
+        fn CFStringGetTypeID() -> usize;
+        fn CFGetTypeID(cf: CFTypeRef) -> usize;
+        fn CFStringGetLength(the_string: CFStringRef) -> CFIndex;
+        fn CFStringGetCharacters(the_string: CFStringRef, range: CFRange, buffer: *mut u16);
+        fn CFRelease(cf: CFTypeRef);
+        static kCFAllocatorDefault: *const c_void;
+    }
+
+    const KAX_ERROR_SUCCESS: i32 = 0;
+    const KCF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+
+    pub fn focused_selection_text() -> Option<String> {
+        unsafe {
+            let system = AXUIElementCreateSystemWide();
+            if system.is_null() {
+                return None;
+            }
+
+            let focused_attr = cfstring("AXFocusedUIElement")?;
+            let mut focused: CFTypeRef = std::ptr::null();
+            let focused_result = AXUIElementCopyAttributeValue(system, focused_attr, &mut focused);
+            CFRelease(focused_attr);
+            if focused_result != KAX_ERROR_SUCCESS || focused.is_null() {
+                CFRelease(system);
+                return None;
+            }
+
+            let mut text_value: Option<String> = None;
+
+            let selected_attr = cfstring("AXSelectedText");
+            let mut selected: CFTypeRef = std::ptr::null();
+            if let Some(attr) = selected_attr {
+                if AXUIElementCopyAttributeValue(focused as AXUIElementRef, attr, &mut selected)
+                    == KAX_ERROR_SUCCESS
+                    && !selected.is_null()
+                {
+                    text_value = cfstring_to_string(selected);
+                    CFRelease(selected);
+                }
+                CFRelease(attr);
+            }
+
+            if text_value.as_ref().map(|s| s.is_empty()).unwrap_or(true) {
+                let value_attr = cfstring("AXValue");
+                let mut value: CFTypeRef = std::ptr::null();
+                if let Some(attr) = value_attr {
+                    if AXUIElementCopyAttributeValue(focused as AXUIElementRef, attr, &mut value)
+                        == KAX_ERROR_SUCCESS
+                        && !value.is_null()
+                    {
+                        text_value = cfstring_to_string(value);
+                        CFRelease(value);
+                    }
+                    CFRelease(attr);
+                }
+            }
+
+            CFRelease(focused);
+            CFRelease(system);
+
+            text_value
+        }
+    }
+
+    unsafe fn cfstring_to_string(value: CFTypeRef) -> Option<String> {
+        if CFGetTypeID(value) != CFStringGetTypeID() {
+            return None;
+        }
+        let len = CFStringGetLength(value as CFStringRef);
+        if len <= 0 {
+            return Some(String::new());
+        }
+        let mut buffer = vec![0u16; len as usize];
+        CFStringGetCharacters(
+            value as CFStringRef,
+            CFRange {
+                location: 0,
+                length: len,
+            },
+            buffer.as_mut_ptr(),
+        );
+        Some(String::from_utf16_lossy(&buffer))
+    }
+
+    unsafe fn cfstring(text: &str) -> Option<CFStringRef> {
+        let cstr = CString::new(text).ok()?;
+        let cf =
+            CFStringCreateWithCString(kCFAllocatorDefault, cstr.as_ptr(), KCF_STRING_ENCODING_UTF8);
+        if cf.is_null() {
+            None
+        } else {
+            Some(cf)
+        }
+    }
+
+    pub fn show_permission_alert() {
+        unsafe {
+            let header = cfstring("アクセシビリティ権限が必要です");
+            let message = cfstring("plamo-translate のクイック翻訳を使うにはシステム環境設定 > プライバシーとセキュリティ > アクセシビリティでアプリに許可を付与してください。");
+            let button = cfstring("了解");
+            if let (Some(h), Some(m), Some(b)) = (header, message, button) {
+                let _ = CFUserNotificationDisplayAlert(
+                    0.0,
+                    0,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    h,
+                    m,
+                    b,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                );
+                CFRelease(h);
+                CFRelease(m);
+                CFRelease(b);
+            }
+        }
+    }
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let tasks: TaskMap = Arc::new(AsyncMutex::new(HashMap::new()));
-    let double_copy = Arc::new(StdMutex::new(DoubleCopyState { last: None }));
-    let shared = DoubleCopyShared(double_copy.clone());
 
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
-        .plugin(tauri_plugin_clipboard::init())
         .manage(tasks)
-        .manage(shared.clone())
         .invoke_handler(tauri::generate_handler![
             translate_plamo,
             abort_translation,
@@ -460,29 +591,22 @@ pub fn run() {
             save_settings,
             append_history,
             load_history,
-            update_shortcut,
-            check_plamo_cli
+            check_plamo_cli,
+            update_shortcut
         ])
         .setup(move |app| {
-            // Register quick shortcut from saved settings
             let app_handle = app.handle();
             let cfg = read_settings_from_disk(&app_handle);
-            let key = cfg
-                .double_copy
-                .shortcut
-                .unwrap_or_else(|| "cmd-shift-c".into());
-            // グローバルショートカット登録失敗でアプリが落ちないようにする
-            if let Err(e) = register_quick_shortcut(&app_handle, double_copy.clone(), &key) {
+            let key = cfg.quick_shortcut.unwrap_or_else(|| "cmd-j".into());
+            if let Err(e) = register_quick_shortcut(&app_handle, &key) {
                 #[cfg(debug_assertions)]
                 eprintln!("[global-shortcut] register failed: {}", e);
-                // フロントに通知（UIで案内を出す想定）
                 let _ = app_handle.emit(
                     "global-shortcut:register-error",
                     serde_json::json!({
                         "message": e.to_string(),
                     }),
                 );
-                // ここで Err を返すと macOS の didFinishLaunching 経由で panic/abort するため握り潰して継続
             }
             Ok(())
         })
@@ -491,12 +615,8 @@ pub fn run() {
 }
 
 #[tauri::command]
-fn update_shortcut(
-    app: tauri::AppHandle,
-    shared: tauri::State<'_, DoubleCopyShared>,
-    shortcut: String,
-) -> Result<(), String> {
-    register_quick_shortcut(&app, shared.0.clone(), &shortcut).map_err(|e| e.to_string())
+fn update_shortcut(app: tauri::AppHandle, shortcut: String) -> Result<(), String> {
+    register_quick_shortcut(&app, &shortcut).map_err(|e| e.to_string())
 }
 
 // Clipboard commands are omitted; frontend uses navigator.clipboard.
